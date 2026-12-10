@@ -1,8 +1,8 @@
 # GCP security review: the estate is exactly its service account impersonation graph
 
-GCP inverts the IAM problem that AWS estates have: instead of thousands of human identities in one account, you get many projects stitched together by service accounts doing the actual work. That inversion changes what the review is. In AWS I hunt trust policies; in GCP I build the service account impersonation graph, because that graph is where a phished user becomes a production compute admin in two or three hops. My thesis: most GCP estates are one undrawn graph away from a full compromise, and the graph was never drawn because the tooling shows grants per project while attackers read grants across the whole organization.
+GCP inverts the IAM problem that AWS estates have: instead of thousands of human identities in one account, you get many projects stitched together by service accounts doing the actual work. That inversion changes what the review is. In AWS I hunt trust policies; in GCP I build the service account impersonation graph, because that graph is where a phished user becomes a production compute admin in two or three hops. My thesis: most GCP estates are one undrawn graph away from a full compromise, and nobody drew the graph because the tooling shows grants per project while attackers read grants across the whole organization.
 
-The mental model I organize the whole review around is the hop economy. In GCP, security posture is not measured in grants -- it is measured in hops between a human identity and a destructive capability. Every `actAs` edge is one hop; every key lying in a repo is a zero-hop edge. The unit matters because defenders audit grants (thousands of rows, all locally reasonable) while attackers traverse hops (two or three moves, each individually unremarkable). An estate can have a beautiful least-privilege story at the grant level and still be one hop from ruin, which is exactly what the incident-response case at the end of these notes demonstrates.
+The mental model I organize the whole review around is the hop economy. In GCP, security posture is not measured in grants -- it is measured in hops between a human identity and a destructive capability. Every `actAs` edge is one hop; every key lying in a repo is a zero-hop edge. The unit matters because defenders audit grants (thousands of rows, all locally reasonable) while attackers traverse hops (two or three moves, each individually unremarkable). An estate can have a beautiful least-privilege story at the grant level and still be one hop from ruin, which is what the closing case shows.
 
 ## Key sprawl is the signature failure
 
@@ -81,6 +81,42 @@ One engagement shaped how I report GCP: the client's security team was confident
 ## What I would attach my name to
 
 GCP hands you clean primitives and no forcing function to compose them safely. The estate's security is exactly the impersonation graph, so draw it before someone else walks it.
+
+## The dialectic: GCP's strongest defense, stated properly
+
+The best version of GCP's defense is not the console's IAM pages -- it is the combination GCP gives you and few estates assemble: workload identity federation everywhere (no user-managed keys at all), org policy `iam.allowedPolicyMemberDomains` plus `iam.disableServiceAccountKeyCreation` inherited at the folder, short-lived tokens only, data-access logs on the crown-jewel datasets, and Policy Analyzer runs against the impersonation graph on a schedule. Stated honestly, this defense is close to airtight for the identity plane: with zero keys and domain-restricted trust, the classic entry points -- leaked JSON, cross-org confused deputy -- structurally cannot happen, and I have seen two estates where they genuinely cannot. The bypass evolution that actually occurred moved to the edges the org policy cannot name: Default compute service accounts (which federation never touches), service agents with inherited broad grants that nobody's graph includes, and the human side -- a phished user with actAs needs no key and no domain violation at all. The defense's own strength created the shift: attackers stopped stealing credentials and started borrowing identities through legitimate minting APIs, which look identical to automation. Where it genuinely holds: any attack that requires a standing credential or an out-of-domain trust. Where it honestly loses: any estate where the graph was composed grant-by-grant without ever being traversed, because the defense audits units and the attack travels in hops.
+
+## End-to-end trace: one phish to production compute in three hops
+
+Follow one authentication: a phished marketing user, j.doe@corp.tld, at 14:02. Hop 1: the user's session runs `gcloud asset search-all-iam-policies --scope=organizations/123 --query="policy:actAs"` from the workstation; admin-activity logs record a read-shaped Asset Inventory call from a principal that normally never touches it. Hop 2: the result names ci-deployer@prod.iam.gserviceaccount.com holding `iam.serviceAccountUser`; the session calls `GenerateAccessToken` on it -- one write-shaped `google.iam.admin.v1.GenerateAccessToken` row at 14:07, the loudest single line in the whole chain. Hop 3: ci-deployer can actAs prod-orchestrator@, which holds `roles/compute.admin` on the production project; a second mint at 14:09 completes the walk. Hop 4: the token creates a snapshot job -- data now leaves with Compute's own credentials, no bucket ACL touched. Total elapsed: seven minutes, two mints, zero keys, zero policy changes, and every log row individually explainable as automation running late. The defense that mattered lived at hop 2: alerting on GenerateAccessToken from a human principal outside pipeline windows. Before and after, the chain is indistinguishable from the estate working normally.
+
+## Actor tiers on the impersonation graph
+
+Script kiddie: runs a leaked-keys scanner, finds a JSON in a public repo, mints tokens in bulk, and triggers every admin-activity alert in the tenant within an hour -- defenders see a wall of GenerateAccessToken noise and usually catch it. Organized intrusion set: reads the graph first through Asset Inventory (read-shaped, quiet), mints once inside the client's own CI window, does the damage with the borrowed identity's normal tooling, and their main OPSEC spend is choosing mints that blend with existing pipelines. Advanced/resourced actor: never mints at all when a key exists, because user-managed keys leave no admin-activity trail on use -- only data-access rows, which most estates never enabled. Their preferred edge is the one nobody drew: a service agent's inherited grant on a project that changed purpose two years ago. What each tier predicts for defenders: alert storms (tier one), a single unremarkable mint (tier two), and an incident whose first logged event is the exfiltration itself (tier three) -- which is the argument for enabling data-access logs before you need them.
+
+## Detection engineering: the mint alert
+
+```yaml
+title: GenerateAccessToken by Non-Service Identity Outside CI Window
+id: 5b9d2c41-8e7a-4f63-b1c2-0a4e7d9f6c88
+status: stable
+logsource:
+    product: gcp
+    service: cloud.audit
+detection:
+    selection:
+        protoPayload.methodName: google.iam.admin.v1.GenerateAccessToken
+        protoPayload.authenticationInfo.principalEmail|re: '.*@corp\.tld'
+    filter_pipeline:
+        protoPayload.callerSuppliedUserAgent|contains: 'gcloud-ci'
+    condition: selection and not filter_pipeline
+```
+
+False-positive budget: break-glass incident playbooks mint tokens legitimately -- the IR automation case in these notes is exactly that pattern. I budget two to five true break-glass mints a month, each triaged against an open incident ticket; on a healthy estate the rule stays under ten rows a month. What keeps it acceptable is the pairing: a mint with no corresponding ticket is not noise, it is the finding. If the budget grows past what one analyst can read, the answer is not tuning -- it is shrinking the set of identities allowed to actAs at all.
+
+## What I would hunt next
+
+The hop economy implies surfaces the standard review never touches. Cross-project service agent grants: enumerate `gcloud projects get-iam-policy` for members matching `*.gserviceaccount.com` and diff against the owning project's inventory -- orphaned agent grants are the un-drawn edges. Vertex AI and Cloud Functions service attachments: serverless runtimes carry default identities whose actAs reachability almost never appears in anyone's graph. And the federation trust itself: every `iam.workloadIdentityPoolProvider` is a policy document deciding which external tokens become internal identities -- I would audit those attribute condition strings the way I audit CORS policies, because a loose condition is the same bug with a better font.
 
 ---
 
