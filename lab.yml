@@ -1,0 +1,27 @@
+# Lab for gcp-security-review-notes. The actAs graph tool works on any
+# `search-all-iam-policies` export, so the docker lab serves the fixture and
+# verifies the parser end to end. The real skill, walking a live org, belongs
+# in a GCP sandbox you own.
+#
+# One-shot (from this directory):
+#   docker compose up -d
+#   curl -s http://localhost:8090/policies.json -o /tmp/policies.json
+#   python ../v5-poc/gcp-security-review-notes-poc.py /tmp/policies.json j.doe@corp.tld
+#   docker compose down -v
+#
+# Live-org variant (optional, your own sandbox project only):
+#   gcloud asset search-all-iam-policies --scope=projects/YOUR_SANDBOX \
+#     --format=json > /tmp/policies.json
+#   python ../v5-poc/gcp-security-review-notes-poc.py /tmp/policies.json you@yourdom.tld
+
+services:
+  fixture:
+    image: python:3.12-alpine
+    volumes:
+      - ./gcp-security-review-notes-fixture:/srv:ro
+    command: sh -c "cd /srv && python -m http.server 8090"
+    ports:
+      - "8090:8090"
+
+# No GCP emulator exists for Asset Inventory; keep the live-org work in a
+# sandbox folder with billing disabled and a 24h token lifetime on your user.
